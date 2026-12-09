@@ -352,7 +352,7 @@ impl Widget for &mut App {
     fn render(self, area: Rect, buf: &mut Buffer) {
         use Constraint::{Length, Min};
         let [top, colors] = area.layout(&Layout::vertical([Length(1), Min(0)]));
-        let [title, fps] = top.layout(&Layout::horizontal([Min(0), Length(8)]));
+        let [title, fps] = top.layout(&Layout::horizontal([Min(0), Length(10)]));
         let mode = self.draw_mode;
         let pacing = self.pacing;
         let buffering = self.buffering.get();
