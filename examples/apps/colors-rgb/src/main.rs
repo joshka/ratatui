@@ -19,6 +19,7 @@
 use std::cell::Cell;
 use std::io::{self, Stdout, Write, stdout};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -32,6 +33,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Color;
 use ratatui::text::Text;
 use ratatui::widgets::Widget;
+use ratatui_crossterm::DIRECT_ENCODE;
 
 fn main() -> Result<()> {
     color_eyre::install()?;
@@ -284,6 +286,10 @@ impl App {
             match key.code {
                 KeyCode::Char('d' | 'D') => self.toggle_draw_mode(),
                 KeyCode::Char('b' | 'B') => self.toggle_buffering(),
+                KeyCode::Char('e' | 'E') => {
+                    DIRECT_ENCODE.fetch_xor(true, Ordering::Relaxed);
+                    self.reset_stats();
+                }
                 KeyCode::Char('p' | 'P') => self.next_pacing(),
                 KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.state = AppState::Quit,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -350,10 +356,15 @@ impl Widget for &mut App {
         let mode = self.draw_mode;
         let pacing = self.pacing;
         let buffering = self.buffering.get();
+        let encoder = if DIRECT_ENCODE.load(Ordering::Relaxed) {
+            "Direct"
+        } else {
+            "Crossterm"
+        };
         let wait_ms = self.wait_time.average.as_secs_f64() * 1000.0;
         let draw_ms = self.draw_time.average.as_secs_f64() * 1000.0;
         Text::from(format!(
-            "[p] {pacing:?} | [d] {mode:?} | [b] {buffering:?} | draw {draw_ms:.2} ms | wait {wait_ms:.2} ms | [q] quit"
+            "[p] {pacing:?} | [d] {mode:?} | [b] {buffering:?} | [e] {encoder} | draw {draw_ms:.2} ms | wait {wait_ms:.2} ms | [q] quit"
         ))
         .centered()
         .render(title, buf);

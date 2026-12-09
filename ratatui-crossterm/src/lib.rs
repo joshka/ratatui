@@ -72,14 +72,15 @@
 #![cfg_attr(feature = "document-features", doc = document_features::document_features!())]
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{Hide, MoveTo, RestorePosition, SavePosition, Show};
 #[cfg(feature = "underline-color")]
 use crossterm::style::SetUnderlineColor;
 use crossterm::style::{
     Attribute as CrosstermAttribute, Attributes as CrosstermAttributes, Color as CrosstermColor,
-    Colors as CrosstermColors, ContentStyle, Print, SetAttribute, SetBackgroundColor, SetColors,
-    SetForegroundColor,
+    Colored, Colors as CrosstermColors, ContentStyle, Print, SetAttribute, SetBackgroundColor,
+    SetColors, SetForegroundColor,
 };
 use crossterm::terminal::{self, Clear};
 use crossterm::{execute, queue};
@@ -165,6 +166,8 @@ use ratatui_core::style::{Color, Modifier, Style};
 pub struct CrosstermBackend<W: Write> {
     /// The writer used to send commands to the terminal.
     writer: W,
+    /// Reused between frames by the direct encoder.
+    frame: Vec<u8>,
 }
 
 impl<W> CrosstermBackend<W>
@@ -188,7 +191,10 @@ where
     /// let backend = CrosstermBackend::new(stdout());
     /// ```
     pub const fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            frame: Vec::new(),
+        }
     }
 
     /// Gets the writer.
@@ -238,67 +244,16 @@ where
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        let mut fg = Color::Reset;
-        let mut bg = Color::Reset;
-        #[cfg(feature = "underline-color")]
-        let mut underline_color = Color::Reset;
-        let mut modifier = Modifier::empty();
-        // Position and width of the last cell written, used to skip redundant cursor moves.
-        let mut last: Option<(Position, u16)> = None;
-        for (x, y, cell) in content {
-            // Move the cursor unless it already sits at (x, y), i.e. this cell directly follows
-            // the previous one on the same row, accounting for the width of what was printed.
-            if !matches!(last, Some((p, w)) if p.x.checked_add(w) == Some(x) && y == p.y) {
-                queue!(self.writer, MoveTo(x, y))?;
-            }
-            let width = cell.cell_width();
-            // A VS16 cluster's terminal cursor advance is not reliably predictable.
-            let uncertain_width = width > 1 && cell.symbol().chars().any(|c| c == '\u{FE0F}');
-            last = (!uncertain_width).then_some((Position { x, y }, width));
-            if cell.modifier != modifier {
-                let diff = ModifierDiff {
-                    from: modifier,
-                    to: cell.modifier,
-                };
-                diff.queue(&mut self.writer)?;
-                modifier = cell.modifier;
-            }
-            if cell.fg != fg || cell.bg != bg {
-                queue!(
-                    self.writer,
-                    SetColors(CrosstermColors::new(
-                        cell.fg.into_crossterm(),
-                        cell.bg.into_crossterm(),
-                    ))
-                )?;
-                fg = cell.fg;
-                bg = cell.bg;
-            }
-            #[cfg(feature = "underline-color")]
-            if cell.underline_color != underline_color {
-                let color = cell.underline_color.into_crossterm();
-                queue!(self.writer, SetUnderlineColor(color))?;
-                underline_color = cell.underline_color;
-            }
-
-            queue!(self.writer, Print(cell.symbol()))?;
+        if DIRECT_ENCODE.load(Ordering::Relaxed) {
+            let mut frame = core::mem::take(&mut self.frame);
+            frame.clear();
+            encode::<_, _, true>(&mut frame, content)?;
+            let result = self.writer.write_all(&frame);
+            self.frame = frame;
+            result
+        } else {
+            encode::<_, _, false>(&mut self.writer, content)
         }
-
-        #[cfg(feature = "underline-color")]
-        return queue!(
-            self.writer,
-            SetForegroundColor(CrosstermColor::Reset),
-            SetBackgroundColor(CrosstermColor::Reset),
-            SetUnderlineColor(CrosstermColor::Reset),
-            SetAttribute(CrosstermAttribute::Reset),
-        );
-        #[cfg(not(feature = "underline-color"))]
-        return queue!(
-            self.writer,
-            SetForegroundColor(CrosstermColor::Reset),
-            SetBackgroundColor(CrosstermColor::Reset),
-            SetAttribute(CrosstermAttribute::Reset),
-        );
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
@@ -1611,5 +1566,175 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(style.into_crossterm(), content_style);
+    }
+}
+
+/// Experiment: format RGB colors directly and hand the writer one write per frame.
+#[doc(hidden)]
+pub static DIRECT_ENCODE: AtomicBool = AtomicBool::new(false);
+
+/// Writes `content` as escape sequences.
+fn encode<'a, W, I, const DIRECT: bool>(writer: &mut W, content: I) -> io::Result<()>
+where
+    W: Write,
+    I: Iterator<Item = (u16, u16, &'a Cell)>,
+{
+    // Crossterm writes empty color sequences when NO_COLOR is set, so leave that case to it.
+    let direct = DIRECT && !Colored::ansi_color_disabled_memoized();
+    let mut fg = Color::Reset;
+    let mut bg = Color::Reset;
+    #[cfg(feature = "underline-color")]
+    let mut underline_color = Color::Reset;
+    let mut modifier = Modifier::empty();
+    // Position and width of the last cell written, used to skip redundant cursor moves.
+    let mut last: Option<(Position, u16)> = None;
+    for (x, y, cell) in content {
+        // Move the cursor unless it already sits at (x, y), i.e. this cell directly follows
+        // the previous one on the same row, accounting for the width of what was printed.
+        if !matches!(last, Some((p, w)) if p.x.checked_add(w) == Some(x) && y == p.y) {
+            queue!(writer, MoveTo(x, y))?;
+        }
+        let width = cell.cell_width();
+        // A VS16 cluster's terminal cursor advance is not reliably predictable.
+        let uncertain_width = width > 1 && cell.symbol().chars().any(|c| c == '\u{FE0F}');
+        last = (!uncertain_width).then_some((Position { x, y }, width));
+        if cell.modifier != modifier {
+            let diff = ModifierDiff {
+                from: modifier,
+                to: cell.modifier,
+            };
+            diff.queue(&mut *writer)?;
+            modifier = cell.modifier;
+        }
+        if cell.fg != fg || cell.bg != bg {
+            if let (true, Color::Rgb(fr, fg, fb), Color::Rgb(br, bg, bb)) =
+                (direct, cell.fg, cell.bg)
+            {
+                let mut sequence = RgbSequence::new();
+                sequence.push([fr, fg, fb], [br, bg, bb]);
+                writer.write_all(sequence.as_bytes())?;
+            } else {
+                queue!(
+                    writer,
+                    SetColors(CrosstermColors::new(
+                        cell.fg.into_crossterm(),
+                        cell.bg.into_crossterm(),
+                    ))
+                )?;
+            }
+            fg = cell.fg;
+            bg = cell.bg;
+        }
+        #[cfg(feature = "underline-color")]
+        if cell.underline_color != underline_color {
+            let color = cell.underline_color.into_crossterm();
+            queue!(writer, SetUnderlineColor(color))?;
+            underline_color = cell.underline_color;
+        }
+
+        if DIRECT {
+            writer.write_all(cell.symbol().as_bytes())?;
+        } else {
+            queue!(writer, Print(cell.symbol()))?;
+        }
+    }
+
+    #[cfg(feature = "underline-color")]
+    return queue!(
+        writer,
+        SetForegroundColor(CrosstermColor::Reset),
+        SetBackgroundColor(CrosstermColor::Reset),
+        SetUnderlineColor(CrosstermColor::Reset),
+        SetAttribute(CrosstermAttribute::Reset),
+    );
+    #[cfg(not(feature = "underline-color"))]
+    return queue!(
+        writer,
+        SetForegroundColor(CrosstermColor::Reset),
+        SetBackgroundColor(CrosstermColor::Reset),
+        SetAttribute(CrosstermAttribute::Reset),
+    );
+}
+
+/// Stack buffer for `ESC [ 38;2;r;g;b;48;2;r;g;b m`, which is at most 38 bytes.
+struct RgbSequence {
+    bytes: [u8; 40],
+    len: usize,
+}
+
+impl RgbSequence {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 40],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, fg: [u8; 3], bg: [u8; 3]) {
+        self.push_bytes(b"\x1b[38;2");
+        for channel in fg {
+            self.push_channel(channel);
+        }
+        self.push_bytes(b";48;2");
+        for channel in bg {
+            self.push_channel(channel);
+        }
+        self.push_bytes(b"m");
+    }
+
+    fn push_channel(&mut self, value: u8) {
+        self.push_bytes(b";");
+        if value >= 100 {
+            self.push_bytes(&[b'0' + value / 100]);
+        }
+        if value >= 10 {
+            self.push_bytes(&[b'0' + value / 10 % 10]);
+        }
+        self.push_bytes(&[b'0' + value % 10]);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+#[cfg(test)]
+mod direct_encode_tests {
+    use ratatui_core::buffer::Buffer;
+    use ratatui_core::layout::Rect;
+
+    use super::*;
+
+    #[test]
+    fn direct_output_is_byte_identical() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 256, 4));
+        for (i, cell) in buffer.content.iter_mut().enumerate() {
+            let n = (i % 256) as u8;
+            cell.set_char('▀').set_fg(Color::Rgb(n, 255 - n, n / 2));
+            if i % 7 != 0 {
+                cell.set_bg(Color::Rgb(n / 3, n, 9));
+            }
+            if i % 11 == 0 {
+                cell.modifier = Modifier::BOLD;
+            }
+        }
+        let cells = || {
+            buffer
+                .content
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 13 != 0)
+                .map(|(i, cell)| ((i % 256) as u16, (i / 256) as u16, cell))
+        };
+        let (mut plain, mut direct) = (Vec::new(), Vec::new());
+        encode::<_, _, false>(&mut plain, cells()).unwrap();
+        encode::<_, _, true>(&mut direct, cells()).unwrap();
+        assert!(plain.len() > 10_000);
+        assert_eq!(plain, direct);
     }
 }
