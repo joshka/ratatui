@@ -16,13 +16,17 @@
 //!
 //! [`latest`]: https://github.com/ratatui/ratatui/tree/latest
 
+use std::cell::Cell;
+use std::io::{self, Stdout, Write, stdout};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
-use crossterm::event;
+use crossterm::event::{self, KeyCode, KeyModifiers};
 use palette::convert::FromColorUnclamped;
 use palette::{Okhsv, Srgb};
-use ratatui::DefaultTerminal;
+use ratatui::Terminal;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Color;
@@ -31,7 +35,57 @@ use ratatui::widgets::Widget;
 
 fn main() -> Result<()> {
     color_eyre::install()?;
-    ratatui::run(|terminal| App::default().run(terminal))
+    // Use the normal setup (raw mode, alternate screen, panic hook), but draw through our own
+    // writer.
+    ratatui::init();
+    let result = run();
+    ratatui::restore();
+    result
+}
+
+fn run() -> Result<()> {
+    let app = App::default();
+    let writer = FrameWriter {
+        stdout: stdout(),
+        frame: Vec::new(),
+        buffering: Rc::clone(&app.buffering),
+    };
+    let mut terminal = Terminal::new(CrosstermBackend::new(writer))?;
+    app.run(&mut terminal)
+}
+
+type AppTerminal = Terminal<CrosstermBackend<FrameWriter>>;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Buffering {
+    /// Write straight to [`Stdout`], which passes output on in chunks of about 1 KiB
+    #[default]
+    Stdout,
+
+    /// Collect the whole frame and write it when the backend is flushed
+    Frame,
+}
+
+/// A writer that can switch between the two [`Buffering`] modes while the app is running.
+struct FrameWriter {
+    stdout: Stdout,
+    frame: Vec<u8>,
+    buffering: Rc<Cell<Buffering>>,
+}
+
+impl Write for FrameWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.buffering.get() {
+            Buffering::Stdout => self.stdout.write(bytes),
+            Buffering::Frame => self.frame.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdout.write_all(&self.frame)?;
+        self.frame.clear();
+        self.stdout.flush()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -44,6 +98,73 @@ struct App {
 
     /// A widget that displays the full range of RGB colors that can be displayed in the terminal.
     colors_widget: ColorsWidget,
+
+    /// Whether frames are diffed against the previous frame or written in full
+    draw_mode: DrawMode,
+
+    /// How long to wait for events between frames
+    pacing: Pacing,
+
+    /// Average time spent drawing a frame (excludes waiting for events)
+    draw_time: AverageTime,
+
+    /// Average time spent waiting for events
+    wait_time: AverageTime,
+
+    /// How output is buffered, shared with the [`FrameWriter`]
+    buffering: Rc<Cell<Buffering>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DrawMode {
+    /// Write only the cells that changed since the last frame
+    #[default]
+    Diff,
+
+    /// Write every cell without comparing it to the last frame
+    Full,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Pacing {
+    /// Wait a full 1/60s after each draw, so the frame time is the draw time plus 16.7ms
+    FixedWait,
+
+    /// Wait for whatever is left of the 1/60s frame after drawing
+    #[default]
+    Fps60,
+
+    /// Check for events without waiting
+    Uncapped,
+}
+
+impl Pacing {
+    const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+    fn timeout(self, frame_start: Instant) -> Duration {
+        match self {
+            Self::FixedWait => Self::FRAME,
+            Self::Fps60 => Self::FRAME.saturating_sub(frame_start.elapsed()),
+            Self::Uncapped => Duration::ZERO,
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::FixedWait => Self::Fps60,
+            Self::Fps60 => Self::Uncapped,
+            Self::Uncapped => Self::FixedWait,
+        }
+    }
+}
+
+/// Averages a duration over roughly one second.
+#[derive(Debug, Default)]
+struct AverageTime {
+    total: Duration,
+    frames: u32,
+    window_start: Option<Instant>,
+    average: Duration,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -88,11 +209,50 @@ impl App {
     /// Run the app
     ///
     /// This is the main event loop for the app.
-    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    pub fn run(mut self, terminal: &mut AppTerminal) -> Result<()> {
         while self.is_running() {
-            terminal.draw(|frame| frame.render_widget(&mut self, frame.area()))?;
-            self.handle_events()?;
+            let start = Instant::now();
+            match self.draw_mode {
+                DrawMode::Diff => {
+                    terminal.draw(|frame| frame.render_widget(&mut self, frame.area()))?;
+                }
+                DrawMode::Full => self.draw_full(terminal)?,
+            }
+            self.draw_time.record(start.elapsed());
+            let wait_start = Instant::now();
+            self.handle_events(start)?;
+            self.wait_time.record(wait_start.elapsed());
         }
+        Ok(())
+    }
+
+    /// Equivalent of [`Terminal::draw`](ratatui::Terminal::draw) that skips the diff.
+    ///
+    /// This assumes every cell is one column wide, which is true for this example.
+    fn draw_full(&mut self, terminal: &mut AppTerminal) -> Result<()> {
+        terminal.autoresize()?;
+        let mut frame = terminal.get_frame();
+        let area = frame.area();
+        frame.render_widget(self, area);
+
+        // Take the buffer so that it can be read while the backend is borrowed, without a copy.
+        let buffer = std::mem::take(terminal.current_buffer_mut());
+        let width = usize::from(area.width);
+        let cells = buffer
+            .content
+            .chunks(width)
+            .zip(area.top()..)
+            .flat_map(|(row, y)| {
+                row.iter()
+                    .zip(area.left()..)
+                    .map(move |(cell, x)| (x, y, cell))
+            });
+        terminal.backend_mut().draw(cells)?;
+        *terminal.current_buffer_mut() = buffer;
+
+        terminal.hide_cursor()?;
+        terminal.swap_buffers();
+        Backend::flush(terminal.backend_mut())?;
         Ok(())
     }
 
@@ -101,18 +261,65 @@ impl App {
     }
 
     /// Handle any events that have occurred since the last time the app was rendered.
-    fn handle_events(&mut self) -> Result<()> {
-        // Ensure that the app only blocks for a period that allows the app to render at
-        // approximately 60 FPS (this doesn't account for the time to render the frame, and will
-        // also update the app immediately any time an event occurs)
-        let timeout = Duration::from_secs_f32(1.0 / 60.0);
+    fn handle_events(&mut self, frame_start: Instant) -> Result<()> {
+        let timeout = self.pacing.timeout(frame_start);
         if !event::poll(timeout)? {
             return Ok(());
         }
-        if event::read()?.is_key_press() {
-            self.state = AppState::Quit;
+        if let Some(key) = event::read()?.as_key_press_event() {
+            match key.code {
+                KeyCode::Char('d' | 'D') => self.toggle_draw_mode(),
+                KeyCode::Char('b' | 'B') => self.toggle_buffering(),
+                KeyCode::Char('p' | 'P') => self.next_pacing(),
+                KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.state = AppState::Quit,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.state = AppState::Quit;
+                }
+                _ => {}
+            }
         }
         Ok(())
+    }
+
+    fn toggle_draw_mode(&mut self) {
+        self.draw_mode = match self.draw_mode {
+            DrawMode::Diff => DrawMode::Full,
+            DrawMode::Full => DrawMode::Diff,
+        };
+        self.reset_stats();
+    }
+
+    fn next_pacing(&mut self) {
+        self.pacing = self.pacing.next();
+        self.reset_stats();
+    }
+
+    fn toggle_buffering(&mut self) {
+        self.buffering.set(match self.buffering.get() {
+            Buffering::Stdout => Buffering::Frame,
+            Buffering::Frame => Buffering::Stdout,
+        });
+        self.reset_stats();
+    }
+
+    fn reset_stats(&mut self) {
+        self.wait_time = AverageTime::default();
+        self.draw_time = AverageTime::default();
+        self.fps_widget = FpsWidget::default();
+    }
+}
+
+impl AverageTime {
+    fn record(&mut self, elapsed: Duration) {
+        let window_start = *self.window_start.get_or_insert_with(Instant::now);
+        self.total += elapsed;
+        self.frames += 1;
+        if window_start.elapsed() > Duration::from_secs(1) {
+            self.average = self.total / self.frames;
+            self.total = Duration::ZERO;
+            self.frames = 0;
+            self.window_start = Some(Instant::now());
+        }
     }
 }
 
@@ -126,9 +333,16 @@ impl Widget for &mut App {
         use Constraint::{Length, Min};
         let [top, colors] = area.layout(&Layout::vertical([Length(1), Min(0)]));
         let [title, fps] = top.layout(&Layout::horizontal([Min(0), Length(8)]));
-        Text::from("colors_rgb example. Press q to quit")
-            .centered()
-            .render(title, buf);
+        let mode = self.draw_mode;
+        let pacing = self.pacing;
+        let buffering = self.buffering.get();
+        let wait_ms = self.wait_time.average.as_secs_f64() * 1000.0;
+        let draw_ms = self.draw_time.average.as_secs_f64() * 1000.0;
+        Text::from(format!(
+            "[p] {pacing:?} | [d] {mode:?} | [b] {buffering:?} | draw {draw_ms:.2} ms | wait {wait_ms:.2} ms | [q] quit"
+        ))
+        .centered()
+        .render(title, buf);
         self.fps_widget.render(fps, buf);
         self.colors_widget.render(colors, buf);
     }
