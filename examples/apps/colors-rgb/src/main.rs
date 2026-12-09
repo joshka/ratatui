@@ -131,8 +131,11 @@ enum Pacing {
     FixedWait,
 
     /// Wait for whatever is left of the 1/60s frame after drawing
-    #[default]
     Fps60,
+
+    /// Wait until the next 1/60s tick, so a late wake-up shortens the next wait
+    #[default]
+    Deadline,
 
     /// Check for events without waiting
     Uncapped,
@@ -141,10 +144,19 @@ enum Pacing {
 impl Pacing {
     const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
-    fn timeout(self, frame_start: Instant) -> Duration {
+    fn timeout(self, frame_start: Instant, next_frame: &mut Instant) -> Duration {
         match self {
             Self::FixedWait => Self::FRAME,
             Self::Fps60 => Self::FRAME.saturating_sub(frame_start.elapsed()),
+            Self::Deadline => {
+                let now = Instant::now();
+                *next_frame += Self::FRAME;
+                if *next_frame < now {
+                    // Too far behind to catch up, so start again from here.
+                    *next_frame = now;
+                }
+                *next_frame - now
+            }
             Self::Uncapped => Duration::ZERO,
         }
     }
@@ -152,7 +164,8 @@ impl Pacing {
     const fn next(self) -> Self {
         match self {
             Self::FixedWait => Self::Fps60,
-            Self::Fps60 => Self::Uncapped,
+            Self::Fps60 => Self::Deadline,
+            Self::Deadline => Self::Uncapped,
             Self::Uncapped => Self::FixedWait,
         }
     }
@@ -210,6 +223,7 @@ impl App {
     ///
     /// This is the main event loop for the app.
     pub fn run(mut self, terminal: &mut AppTerminal) -> Result<()> {
+        let mut next_frame = Instant::now();
         while self.is_running() {
             let start = Instant::now();
             match self.draw_mode {
@@ -220,7 +234,7 @@ impl App {
             }
             self.draw_time.record(start.elapsed());
             let wait_start = Instant::now();
-            self.handle_events(start)?;
+            self.handle_events(start, &mut next_frame)?;
             self.wait_time.record(wait_start.elapsed());
         }
         Ok(())
@@ -261,8 +275,8 @@ impl App {
     }
 
     /// Handle any events that have occurred since the last time the app was rendered.
-    fn handle_events(&mut self, frame_start: Instant) -> Result<()> {
-        let timeout = self.pacing.timeout(frame_start);
+    fn handle_events(&mut self, frame_start: Instant, next_frame: &mut Instant) -> Result<()> {
+        let timeout = self.pacing.timeout(frame_start, next_frame);
         if !event::poll(timeout)? {
             return Ok(());
         }
