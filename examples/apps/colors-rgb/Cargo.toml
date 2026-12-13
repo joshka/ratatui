@@ -7,10 +7,11 @@ rust-version.workspace = true
 
 [dependencies]
 color-eyre.workspace = true
-crossterm.workspace = true
 palette.workspace = true
 ratatui.workspace = true
-ratatui-crossterm = { workspace = true, features = ["crossterm_0_29", "underline-color"] }
+uncurses = { path = "../../../../../../uncurses/work/ratatui-main/uncurses" }
+# uncurses main, ported to ratatui#2121 (ScrollByRegion) in ~/local/uncurses/work/ratatui-main.
+uncurses-ratatui = { path = "../../../../../../uncurses/work/ratatui-main/uncurses-ratatui" }
 
 [lints]
 workspace = true

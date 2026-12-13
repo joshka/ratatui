@@ -16,79 +16,35 @@
 //!
 //! [`latest`]: https://github.com/ratatui/ratatui/tree/latest
 
-use std::cell::Cell;
-use std::io::{self, Stdout, Write, stdout};
-use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
-use crossterm::event::{self, KeyCode, KeyModifiers};
 use palette::convert::FromColorUnclamped;
 use palette::{Okhsv, Srgb};
 use ratatui::Terminal;
-use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Color;
 use ratatui::text::Text;
 use ratatui::widgets::Widget;
-use ratatui_crossterm::DIRECT_ENCODE;
+use uncurses::event::Event;
+use uncurses_ratatui::UncursesBackend;
 
 fn main() -> Result<()> {
     color_eyre::install()?;
-    // Use the normal setup (raw mode, alternate screen, panic hook), but draw through our own
-    // writer.
-    ratatui::init();
-    let result = run();
-    ratatui::restore();
-    result
+    let mut backend = UncursesBackend::stdio()?;
+    backend.init()?;
+    backend.enter_alt_screen()?;
+    let mut terminal = Terminal::new(backend)?;
+    let result = App::default().run(&mut terminal);
+    let restore = terminal.backend_mut().restore();
+    result?;
+    restore?;
+    Ok(())
 }
 
-fn run() -> Result<()> {
-    let app = App::default();
-    let writer = FrameWriter {
-        stdout: stdout(),
-        frame: Vec::new(),
-        buffering: Rc::clone(&app.buffering),
-    };
-    let mut terminal = Terminal::new(CrosstermBackend::new(writer))?;
-    app.run(&mut terminal)
-}
-
-type AppTerminal = Terminal<CrosstermBackend<FrameWriter>>;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Buffering {
-    /// Write straight to [`Stdout`], which passes output on in chunks of about 1 KiB
-    #[default]
-    Stdout,
-
-    /// Collect the whole frame and write it when the backend is flushed
-    Frame,
-}
-
-/// A writer that can switch between the two [`Buffering`] modes while the app is running.
-struct FrameWriter {
-    stdout: Stdout,
-    frame: Vec<u8>,
-    buffering: Rc<Cell<Buffering>>,
-}
-
-impl Write for FrameWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self.buffering.get() {
-            Buffering::Stdout => self.stdout.write(bytes),
-            Buffering::Frame => self.frame.write(bytes),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stdout.write_all(&self.frame)?;
-        self.frame.clear();
-        self.stdout.flush()
-    }
-}
+type AppTerminal = Terminal<UncursesBackend<uncurses::terminal::Stdin, uncurses::terminal::Stdout>>;
 
 #[derive(Debug, Default)]
 struct App {
@@ -112,9 +68,6 @@ struct App {
 
     /// Average time spent waiting for events
     wait_time: AverageTime,
-
-    /// How output is buffered, shared with the [`FrameWriter`]
-    buffering: Rc<Cell<Buffering>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +189,7 @@ impl App {
             }
             self.draw_time.record(start.elapsed());
             let wait_start = Instant::now();
-            self.handle_events(start, &mut next_frame)?;
+            self.handle_events(terminal, start, &mut next_frame)?;
             self.wait_time.record(wait_start.elapsed());
         }
         Ok(())
@@ -277,25 +230,24 @@ impl App {
     }
 
     /// Handle any events that have occurred since the last time the app was rendered.
-    fn handle_events(&mut self, frame_start: Instant, next_frame: &mut Instant) -> Result<()> {
+    fn handle_events(
+        &mut self,
+        terminal: &mut AppTerminal,
+        frame_start: Instant,
+        next_frame: &mut Instant,
+    ) -> Result<()> {
         let timeout = self.pacing.timeout(frame_start, next_frame);
-        if !event::poll(timeout)? {
+        let backend = terminal.backend_mut();
+        if !backend.poll_event(Some(timeout))? {
             return Ok(());
         }
-        if let Some(key) = event::read()?.as_key_press_event() {
-            match key.code {
-                KeyCode::Char('d' | 'D') => self.toggle_draw_mode(),
-                KeyCode::Char('b' | 'B') => self.toggle_buffering(),
-                KeyCode::Char('e' | 'E') => {
-                    DIRECT_ENCODE.fetch_xor(true, Ordering::Relaxed);
-                    self.reset_stats();
-                }
-                KeyCode::Char('p' | 'P') => self.next_pacing(),
-                KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.state = AppState::Quit,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.state = AppState::Quit;
-                }
-                _ => {}
+        if let Event::KeyPress(key) = backend.read_event()? {
+            if key.matches("d") || key.matches("shift+d") {
+                self.toggle_draw_mode();
+            } else if key.matches("p") || key.matches("shift+p") {
+                self.next_pacing();
+            } else if key.matches("q") || key.matches("esc") || key.matches("ctrl+c") {
+                self.state = AppState::Quit;
             }
         }
         Ok(())
@@ -311,14 +263,6 @@ impl App {
 
     fn next_pacing(&mut self) {
         self.pacing = self.pacing.next();
-        self.reset_stats();
-    }
-
-    fn toggle_buffering(&mut self) {
-        self.buffering.set(match self.buffering.get() {
-            Buffering::Stdout => Buffering::Frame,
-            Buffering::Frame => Buffering::Stdout,
-        });
         self.reset_stats();
     }
 
@@ -355,16 +299,10 @@ impl Widget for &mut App {
         let [title, fps] = top.layout(&Layout::horizontal([Min(0), Length(10)]));
         let mode = self.draw_mode;
         let pacing = self.pacing;
-        let buffering = self.buffering.get();
-        let encoder = if DIRECT_ENCODE.load(Ordering::Relaxed) {
-            "Direct"
-        } else {
-            "Crossterm"
-        };
         let wait_ms = self.wait_time.average.as_secs_f64() * 1000.0;
         let draw_ms = self.draw_time.average.as_secs_f64() * 1000.0;
         Text::from(format!(
-            "[p] {pacing:?} | [d] {mode:?} | [b] {buffering:?} | [e] {encoder} | draw {draw_ms:.2} ms | wait {wait_ms:.2} ms | [q] quit"
+            "uncurses | [p] {pacing:?} | [d] {mode:?} | draw {draw_ms:.2} ms | wait {wait_ms:.2} ms | [q] quit"
         ))
         .centered()
         .render(title, buf);
